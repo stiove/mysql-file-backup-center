@@ -1,0 +1,114 @@
+name: backup-center
+
+# 每个槽位的两套磁盘和 MySQL server-id 独立，便于先建立新从库再切换。
+x-replica: &replica
+  image: mysql:8.4
+  restart: unless-stopped
+  environment:
+    MYSQL_ROOT_PASSWORD: ${REPLICA_ROOT_PASSWORD:?run scripts/setup.ps1}
+    MYSQL_ROOT_HOST: "%"
+  mem_limit: 768m
+  stop_grace_period: 45s
+
+services:
+  backup:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      metadata:
+        condition: service_healthy
+    environment:
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?run scripts/setup.ps1}
+      APP_DB_PASSWORD: ${APP_DB_PASSWORD:?run scripts/setup.ps1}
+      BACKUP_KEY: ${BACKUP_KEY:?run scripts/setup.ps1}
+      REPLICA_ROOT_PASSWORD: ${REPLICA_ROOT_PASSWORD:?run scripts/setup.ps1}
+      READER_PASSWORD: ${READER_PASSWORD:?run scripts/setup.ps1}
+      READER_HOST: ${READER_HOST:-127.0.0.1}
+      BACKUP_DISPLAY_DIR: ${BACKUP_DIR:?set BACKUP_DIR}
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:8080:8080"
+    volumes:
+      - type: bind
+        source: ${BACKUP_DIR:?set BACKUP_DIR}
+        target: /backups
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+
+  metadata:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: backup_center
+      MYSQL_USER: backup_app
+      MYSQL_PASSWORD: ${APP_DB_PASSWORD:?run scripts/setup.ps1}
+      MYSQL_ROOT_PASSWORD: ${METADATA_ROOT_PASSWORD:?run scripts/setup.ps1}
+    command: "--innodb-buffer-pool-size=96M --performance-schema=OFF --skip-log-bin --max-connections=50"
+    volumes: ["metadata-data:/var/lib/mysql"]
+    mem_limit: 640m
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 15s
+
+  replica-1-a:
+    <<: *replica
+    command: "--server-id=310022 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13312:3306"]
+    volumes: ["replica-1-a-data:/var/lib/mysql"]
+
+  replica-1-b:
+    <<: *replica
+    command: "--server-id=310023 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13313:3306"]
+    volumes: ["replica-1-b-data:/var/lib/mysql"]
+
+  replica-2-a:
+    <<: *replica
+    command: "--server-id=310024 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13314:3306"]
+    volumes: ["replica-2-a-data:/var/lib/mysql"]
+
+  replica-2-b:
+    <<: *replica
+    command: "--server-id=310025 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13315:3306"]
+    volumes: ["replica-2-b-data:/var/lib/mysql"]
+
+  replica-3-a:
+    <<: *replica
+    command: "--server-id=310026 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13316:3306"]
+    volumes: ["replica-3-a-data:/var/lib/mysql"]
+
+  replica-3-b:
+    <<: *replica
+    command: "--server-id=310027 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13317:3306"]
+    volumes: ["replica-3-b-data:/var/lib/mysql"]
+
+  replica-4-a:
+    <<: *replica
+    command: "--server-id=310028 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13318:3306"]
+    volumes: ["replica-4-a-data:/var/lib/mysql"]
+
+  replica-4-b:
+    <<: *replica
+    command: "--server-id=310029 --gtid-mode=OFF_PERMISSIVE --event-scheduler=OFF --read-only=ON --relay-log-recovery=ON --sync-relay-log=1 --skip-replica-start --skip-log-bin --innodb-buffer-pool-size=96M --performance-schema=ON --max-connections=25 --replica-parallel-workers=4 --max-allowed-packet=256M"
+    ports: ["${BIND_HOST:-127.0.0.1}:13319:3306"]
+    volumes: ["replica-4-b-data:/var/lib/mysql"]
+
+volumes:
+  metadata-data:
+  replica-1-a-data:
+  replica-1-b-data:
+  replica-2-a-data:
+  replica-2-b-data:
+  replica-3-a-data:
+  replica-3-b-data:
+  replica-4-a-data:
+  replica-4-b-data:

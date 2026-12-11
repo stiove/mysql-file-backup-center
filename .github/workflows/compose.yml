@@ -1,0 +1,53 @@
+name: Docker Compose smoke test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      # 每次测试使用临时归档目录、配置库和随机凭据。
+      - name: Create test settings
+        shell: bash
+        run: |
+          local_archive="$RUNNER_TEMP/backup-center-archive"
+          mkdir -p "$local_archive"
+          chmod 777 "$local_archive"
+          key=$(openssl rand -base64 32)
+          echo "::add-mask::$key"
+          printf 'BACKUP_DIR=%s\nBACKUP_KEY=%s\n' "$local_archive" "$key" >> "$GITHUB_ENV"
+          for var in ADMIN_PASSWORD APP_DB_PASSWORD METADATA_ROOT_PASSWORD REPLICA_ROOT_PASSWORD READER_PASSWORD; do
+            password=$(openssl rand -hex 16)
+            echo "::add-mask::$password"
+            printf '%s=%s\n' "$var" "$password" >> "$GITHUB_ENV"
+          done
+      # 检查服务首启、所有本地数据库端口和后台实时报表。
+      - name: Build and start containers
+        run: |
+          docker compose config --quiet
+          docker compose up -d --build
+      - name: Check API and replica endpoints
+        shell: bash
+        run: |
+          api=http://127.0.0.1:8080/api/status
+          for attempt in {1..60}; do
+            if curl -fsS -u "admin:$ADMIN_PASSWORD" "$api" > /tmp/backup-status.json; then break; fi
+            sleep 2
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' "$api")" = 401
+          jq -e '.disk.free_bytes > 0 and (.servers | length) == 0 and (.first_midnight | endswith("T00:00:00+08:00"))' /tmp/backup-status.json
+          for slot in 1 2 3 4; do
+            for bank in a b; do
+              docker compose exec -T "replica-$slot-$bank" sh -c 'mysqladmin ping --silent --wait=20 -h 127.0.0.1'
+            done
+          done
+      - name: Print service diagnostics
+        if: failure()
+        run: docker compose logs --tail=60
+      - name: Stop test containers
+        if: always()
+        run: docker compose down -v
