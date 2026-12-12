@@ -25,6 +25,8 @@ var schema string
 type server struct {
 	ID              int        `json:"id"`
 	Name            string     `json:"name"`
+	Platform        string     `json:"platform"`
+	Slot            int        `json:"-"`
 	SSHHost         string     `json:"ssh_host"`
 	SSHPort         int        `json:"ssh_port"`
 	SSHUser         string     `json:"ssh_user"`
@@ -77,7 +79,7 @@ type store struct {
 	cipher.AEAD
 }
 
-const serverColumns = `id,name,ssh_host,ssh_port,ssh_user,ssh_fingerprint,mysql_host,mysql_port,mysql_user,
+const serverColumns = `id,name,platform,COALESCE(replica_slot,0),ssh_host,ssh_port,ssh_user,ssh_fingerprint,mysql_host,mysql_port,mysql_user,
 	sealed_credentials,desired_databases,active_databases,bank,state,scheduled_at,last_error,retiring_bank`
 
 const policyColumns = `p.id,p.server_id,p.name,p.remote_root,p.mode,p.speed_kib,p.interval_minutes,
@@ -97,7 +99,22 @@ func (s store) initialize(ctx context.Context) error {
 			return err
 		}
 	}
-	return nil
+	var upgraded bool
+	if err := s.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='servers' AND COLUMN_NAME='replica_slot')`).Scan(&upgraded); err != nil {
+		return err
+	}
+	if !upgraded {
+		if _, err := s.ExecContext(ctx, `ALTER TABLE servers
+			ADD COLUMN platform ENUM('linux','windows','mysql') NOT NULL DEFAULT 'linux',
+			ADD COLUMN replica_slot TINYINT UNSIGNED NULL UNIQUE`); err != nil {
+			return err
+		}
+	}
+	// 升级被中断时可重复补齐旧实例原有的连接端口。
+	_, err := s.ExecContext(ctx, `UPDATE servers SET replica_slot=id
+		WHERE replica_slot IS NULL AND mysql_host<>'' AND id BETWEEN 1 AND ?`, slotCount)
+	return err
 }
 
 // newStore 封装备份凭据的认证加密。
@@ -149,7 +166,7 @@ func (s store) sshConfig(v server) (protocol.Credentials, error) {
 func scanServer(row rowScanner) (server, error) {
 	var v server
 	var desired, active []byte
-	err := row.Scan(&v.ID, &v.Name, &v.SSHHost, &v.SSHPort, &v.SSHUser, &v.SSHFingerprint,
+	err := row.Scan(&v.ID, &v.Name, &v.Platform, &v.Slot, &v.SSHHost, &v.SSHPort, &v.SSHUser, &v.SSHFingerprint,
 		&v.MySQLHost, &v.MySQLPort, &v.MySQLUser, &v.Sealed, &desired, &active, &v.Bank,
 		&v.State, &v.ScheduledAt, &v.LastError, &v.RetiringBank)
 	if err != nil {
@@ -164,6 +181,16 @@ func scanServer(row rowScanner) (server, error) {
 // server 返回单台已配置服务器。
 func (s store) server(ctx context.Context, id int) (server, error) {
 	return scanServer(s.QueryRowContext(ctx, "SELECT "+serverColumns+" FROM servers WHERE id=?", id))
+}
+
+func (s store) availableSlot(ctx context.Context) (int, error) {
+	var slot int
+	err := s.QueryRowContext(ctx, `WITH RECURSIVE slots(id) AS (
+		SELECT 1 UNION ALL SELECT id+1 FROM slots WHERE id < ?
+	) SELECT id FROM slots WHERE NOT EXISTS (
+		SELECT 1 FROM servers WHERE replica_slot=slots.id
+	) ORDER BY id LIMIT 1`, slotCount).Scan(&slot)
+	return slot, err
 }
 
 // servers 按槽位列出服务器。

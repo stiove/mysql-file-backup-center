@@ -27,6 +27,7 @@ type Config struct {
 	Slot           int
 	Bank           string
 	SourceAddr     string
+	Direct         bool
 	SourceUser     string
 	SourcePassword string
 	Databases      []string
@@ -292,12 +293,12 @@ func ident(name string) string {
 }
 
 // localSourceAddr 替换监听服务名，保留当前槽位的 SSH 转发端口。
-func (m Manager) localSourceAddr(addr string) (string, int, error) {
-	host, portText, err := net.SplitHostPort(addr)
+func (m Manager) localSourceAddr(cfg Config) (string, int, error) {
+	host, portText, err := net.SplitHostPort(cfg.SourceAddr)
 	if err != nil {
 		return "", 0, err
 	}
-	if m.TunnelHost != "" {
+	if !cfg.Direct && m.TunnelHost != "" {
 		host = m.TunnelHost
 	}
 	port, err := strconv.Atoi(portText)

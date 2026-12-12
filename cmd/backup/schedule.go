@@ -159,7 +159,8 @@ func (a *app) initializeReplica(ctx context.Context, id int) {
 	creds, err := a.store.decrypt(value)
 	if err == nil {
 		err = a.replicas.Initialize(ctx, replica.Config{
-			Slot: id, Bank: bank, SourceAddr: tunnelAddress(id), SourceUser: value.MySQLUser,
+			Slot: value.Slot, Bank: bank, SourceAddr: value.mysqlAddress(), SourceUser: value.MySQLUser,
+			Direct:         value.Platform == "mysql",
 			SourcePassword: creds.MySQLPassword, Databases: value.Databases, ReaderPassword: a.readerPass,
 		})
 	}
@@ -177,7 +178,7 @@ func (a *app) retire(ctx context.Context, value server) {
 	defer a.fileJobs.Delete(-value.ID)
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	if err := a.replicas.Stop(ctx, value.ID, value.RetiringBank); err != nil {
+	if err := a.replicas.Stop(ctx, value.Slot, value.RetiringBank); err != nil {
 		log.Printf("停止旧从库 %d-%s：%v", value.ID, value.RetiringBank, err)
 		return
 	}
@@ -318,11 +319,11 @@ func (a *app) observe(ctx context.Context, s server) {
 	defer cancel()
 	current := sample{bank: s.Bank, checked: time.Now(), state: "degraded"}
 	defer func() { a.snapshots.Store(s.ID, current) }()
-	if err := a.replicas.ResumeIfNeeded(ctx, s.ID, s.Bank); err != nil {
+	if err := a.replicas.ResumeIfNeeded(ctx, s.Slot, s.Bank); err != nil {
 		current.problem = "无法启动从库复制：" + shortError(err)
 		return
 	}
-	status, err := a.replicas.Status(ctx, s.ID, s.Bank)
+	status, err := a.replicas.Status(ctx, s.Slot, s.Bank)
 	if err != nil {
 		current.problem = "无法查询从库：" + shortError(err)
 		return
@@ -341,7 +342,7 @@ func (a *app) observe(ctx context.Context, s server) {
 		current.problem = shortError(err)
 		return
 	}
-	file, pos, err := a.replicas.SourcePosition(ctx, tunnelAddress(s.ID), s.MySQLUser, values.MySQLPassword)
+	file, pos, err := a.replicas.SourcePosition(ctx, s.mysqlAddress(), s.MySQLUser, values.MySQLPassword)
 	if err != nil {
 		current.problem = "无法核对主库日志位置：" + shortError(err)
 		return

@@ -22,7 +22,7 @@ func (m Manager) Initialize(ctx context.Context, cfg Config) (err error) {
 	if utf8.RuneCountInString(cfg.SourcePassword) > 32 {
 		return errors.New("MySQL 原生复制账号密码最多支持 32 个字符")
 	}
-	host, port, err := m.localSourceAddr(cfg.SourceAddr)
+	host, port, err := m.localSourceAddr(cfg)
 	if err != nil {
 		return err
 	}

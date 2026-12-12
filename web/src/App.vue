@@ -2,18 +2,20 @@
 // 页面导航、状态与任务都以 Go 接口返回的数据为准。
 import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
 import {
-  AlertCircle, Archive, ArrowDownToLine, ChevronLeft, ChevronRight,
+  AlertCircle, Archive, ArrowDownToLine, ArrowRight, ChevronLeft, ChevronRight,
   CircleCheck, Clock3, Copy, Database, FolderClosed, HardDrive, LayoutDashboard,
-  Plug, Plus, RefreshCw, Search, Server, X,
+  Layers, LogOut, Monitor, Pencil, Plug, Plus, RefreshCw, Search, Server, X,
 } from '@lucide/vue'
 import { request } from './api.js'
 import { bytes, number, policyBadge, replicaBadge, time } from './format.js'
 
+defineProps({ account: String, version: String })
+const emit = defineEmits(['signed-out'])
 const navigation = [
-  { id: 'overview', label: '运行总览', icon: LayoutDashboard, detail: '数据库复制、文件归档与本地存储状态。' },
-  { id: 'servers', label: '服务器', icon: Server, detail: '配置公网服务器的 SSH 和 MySQL 连接。' },
-  { id: 'databases', label: '数据库', icon: Database, detail: '配置备份范围，查看复制延迟和只读连接。' },
-  { id: 'files', label: '文件归档', icon: FolderClosed, detail: '配置拉取目录，查找已归档文件的本地路径。' },
+  { id: 'overview', label: '运行总览', icon: LayoutDashboard },
+  { id: 'servers', label: '服务器', icon: Server },
+  { id: 'databases', label: '数据库', icon: Database },
+  { id: 'files', label: '文件归档', icon: FolderClosed },
 ]
 function currentView() {
   const value = window.location.hash.slice(1)
@@ -22,7 +24,10 @@ function currentView() {
 const view = ref(currentView())
 const title = computed(() => navigation.find((entry) => entry.id === view.value))
 const overview = ref({ disk: {}, servers: [], policies: [] })
-const servers = computed(() => overview.value.servers ?? [])
+const sources = computed(() => overview.value.servers ?? [])
+const servers = computed(() => sources.value.filter((source) => source.platform !== 'mysql'))
+const databaseSources = computed(() => sources.value.filter((source) => source.mysql_host))
+const selectedServer = computed(() => servers.value.find((server) => server.id === form.value.server_id))
 const policies = computed(() => overview.value.policies ?? [])
 const loaded = ref(false)
 const loading = ref(false)
@@ -32,8 +37,11 @@ const toast = ref(null)
 let toastTimer = 0
 let polling = 0
 
-const healthyCount = computed(() => servers.value.filter((server) => server.lag_state === 'ok' && server.active_databases?.length).length)
-const trackedCount = computed(() => servers.value.filter((server) => server.active_databases?.length || server.databases?.length).length)
+const healthyCount = computed(() => databaseSources.value.filter((server) => server.lag_state === 'ok' && server.active_databases?.length).length)
+const trackedCount = computed(() => databaseSources.value.filter((server) => server.active_databases?.length || server.databases?.length).length)
+const activeCount = computed(() => databaseSources.value.reduce((count, server) => count + (server.active_databases?.length || 0), 0))
+const scheduledPolicies = computed(() => [...policies.value].sort((first, second) =>
+  Number(second.state === 'running') - Number(first.state === 'running') || Date.parse(first.next_run_at) - Date.parse(second.next_run_at)))
 const fileCount = computed(() => policies.value.reduce((total, policy) => total + Number(policy.archived_count ?? 0), 0))
 const disk = computed(() => overview.value.disk ?? {})
 const usedPercentage = computed(() => {
@@ -42,11 +50,11 @@ const usedPercentage = computed(() => {
   return Math.min(100, Math.max(0, Math.round((1 - free / total) * 100)))
 })
 const issues = computed(() => {
-  const dbIssues = servers.value
+  const dbIssues = databaseSources.value
     .filter((server) => server.last_error || server.lag_state === 'degraded')
     .map((server) => ({ name: server.name, message: server.last_error || '复制延迟超过目标或复制线程中断', view: 'databases' }))
   const fileIssues = policies.value
-    .filter((policy) => policy.last_error)
+    .filter((policy) => policy.last_error && policy.state !== 'paused')
     .map((policy) => ({ name: policy.name, message: policy.last_error, view: 'files' }))
   return [...dbIssues, ...fileIssues]
 })
@@ -106,9 +114,12 @@ function onHashChange() {
   view.value = currentView()
 }
 watch(view, (nextView) => {
+  toast.value = null
+  document.title = `${title.value.label} · ulam_backup`
   if (nextView === 'files') searchFiles()
 })
 onMounted(() => {
+  document.title = `${title.value.label} · ulam_backup`
   refresh()
   if (view.value === 'files') searchFiles()
   window.addEventListener('hashchange', onHashChange)
@@ -126,11 +137,15 @@ const modal = ref(null)
 const form = ref({})
 const dialogError = ref('')
 const busy = ref(false)
+const withMySQL = ref(false)
+const signingOut = ref(false)
 const catalogLoading = ref(false)
 const catalog = ref([])
 const actionKey = ref('')
 const modalTitle = computed(() => {
   switch (modal.value?.type) {
+    case 'mysql':
+      return modal.value.item ? '编辑 MySQL 连接' : '添加 MySQL 直连'
     case 'server':
       return modal.value.item ? '编辑服务器' : '添加服务器'
     case 'policy':
@@ -146,17 +161,19 @@ const modalTitle = computed(() => {
 async function showModal(type, item = null) {
   modal.value = { type, item }
   dialogError.value = ''
-  if (type === 'server') {
+  if (type === 'server' || type === 'mysql') {
+    withMySQL.value = type === 'mysql' || (item ? !!item.mysql_host : false)
     form.value = {
       name: item?.name ?? '',
+      platform: type === 'mysql' ? 'mysql' : (item?.platform || 'linux'),
       ssh_host: item?.ssh_host ?? '',
       ssh_port: item?.ssh_port ?? 22,
       ssh_user: item?.ssh_user ?? '',
       ssh_fingerprint: item?.ssh_fingerprint ?? '',
       ssh_key: '',
       ssh_password: '',
-      mysql_host: item?.mysql_host ?? '127.0.0.1',
-      mysql_port: item?.mysql_port ?? 3306,
+      mysql_host: item?.mysql_host || (type === 'mysql' ? '' : '127.0.0.1'),
+      mysql_port: item?.mysql_port || 3306,
       mysql_user: item?.mysql_user ?? '',
       mysql_password: '',
     }
@@ -176,13 +193,14 @@ async function showModal(type, item = null) {
     form.value = { databases: [...(item.databases ?? [])], start: 'midnight' }
   }
   await nextTick()
-  dialog.value?.showModal()
+  if (!dialog.value?.open) dialog.value?.showModal()
   if (type === 'database') await loadDatabases(item)
 }
 function closeModal() {
   if (!busy.value && !catalogLoading.value) dialog.value?.close()
 }
 function dialogClosed() {
+  if (dialog.value?.open) return
   modal.value = null
   form.value = {}
   catalog.value = []
@@ -210,11 +228,20 @@ async function submitModal() {
   busy.value = true
   dialogError.value = ''
   try {
-    if (type === 'server') {
+    if (type === 'server' || type === 'mysql') {
       const values = { ...form.value }
-      if (!item && !values.ssh_key.trim() && !values.ssh_password) throw new Error('请输入 SSH 私钥或密码')
-      await request(item ? `/servers/${item.id}` : '/servers', item ? 'PUT' : 'POST', values)
-      notify(item ? '服务器配置已保存' : '服务器已添加')
+      if (type === 'server' && !item && !values.ssh_key.trim() && !values.ssh_password) throw new Error('请输入 SSH 私钥或密码')
+      if (!withMySQL.value) {
+        Object.assign(values, { mysql_host: '', mysql_port: 0, mysql_user: '', mysql_password: '' })
+      }
+      const result = await request(item ? `/servers/${item.id}` : '/servers', item ? 'PUT' : 'POST', values)
+      if (type === 'mysql' && !item) {
+        await refresh()
+        const connection = { id: result.id, name: values.name, databases: [] }
+        await showModal('database', connection)
+        return
+      }
+      notify(type === 'mysql' ? 'MySQL 连接已保存' : (item ? '服务器配置已保存' : '服务器已添加'))
     }
     if (type === 'policy') {
       const values = { ...form.value }
@@ -252,8 +279,20 @@ async function runAction(key, path, onSuccess) {
   }
 }
 function testServer(server) {
+  const transport = server.platform === 'mysql' ? 'MySQL' : 'SSH 和 MySQL'
   return runAction(`test-${server.id}`, `/servers/${server.id}/test`, (result) =>
-    `SSH 和 MySQL 连接正常 · 发现 ${number.format(result.databases?.length ?? 0)} 个可选数据库`)
+    server.mysql_host ? `${transport} 连接正常 · 发现 ${number.format(result.databases?.length ?? 0)} 个可选数据库` : 'SSH 和 SFTP 连接正常')
+}
+async function logout() {
+  signingOut.value = true
+  try {
+    await request('/logout', 'POST', {})
+    emit('signed-out')
+  } catch (failure) {
+    notify(failure.message, true)
+  } finally {
+    signingOut.value = false
+  }
 }
 function runFilePolicy(policy) {
   return runAction(`policy-${policy.id}`, `/policies/${policy.id}/run`, () =>
@@ -274,6 +313,10 @@ function readerAddress(server) {
   const host = server.reader_host.includes(':') ? `[${server.reader_host}]` : server.reader_host
   return `${host}:${server.reader_port}`
 }
+function pathLabel(policy) {
+  if (/^\/[A-Za-z]:\//.test(policy.remote_root)) return policy.remote_root.slice(1).replaceAll('/', '\\')
+  return policy.remote_root
+}
 </script>
 
 <template>
@@ -281,8 +324,8 @@ function readerAddress(server) {
   <div class="shell">
     <aside class="sidebar">
       <a class="brand" href="#overview">
-        <span class="brand-icon"><Archive :size="21" :stroke-width="2.4" /></span>
-        <span>备份中心</span>
+        <span class="brand-icon"><Layers :size="22" :stroke-width="2.2" /></span>
+        <span>ulam_backup</span>
       </a>
       <nav aria-label="主要导航">
         <a v-for="entry in navigation" :key="entry.id" :href="`#${entry.id}`" :aria-current="view === entry.id ? 'page' : undefined">
@@ -290,20 +333,33 @@ function readerAddress(server) {
           <span>{{ entry.label }}</span>
         </a>
       </nav>
-      <div class="sidebar-footer"><Clock3 :size="15" /> 北京时间 · UTC+8</div>
+      <div class="sidebar-footer">
+        <span class="avatar">{{ account.slice(0, 1).toUpperCase() }}</span>
+        <div><strong>{{ account }}</strong><small>管理员</small></div>
+        <button class="icon-button" type="button" aria-label="退出登录" title="退出登录" :disabled="signingOut" @click="logout"><LogOut :size="17" /></button>
+      </div>
     </aside>
 
     <main class="main">
       <header class="toolbar">
-        <div class="breadcrumb">备份中心 <ChevronRight :size="14" /> <strong>{{ title.label }}</strong></div>
-        <button class="button secondary small" type="button" :disabled="loading" @click="refresh(); if (view === 'files') searchFiles(page)">
-          <RefreshCw :size="15" :class="{ spinning: loading }" /> 刷新
-        </button>
+        <div class="breadcrumb">备份中心 <span class="build-version">v{{ version }}</span></div>
+        <div class="toolbar-actions">
+          <span v-if="lastFetched" class="status-note"><Clock3 :size="14" /> 北京时间 {{ time(lastFetched).slice(-8) }}</span>
+          <button class="icon-button" title="刷新状态" aria-label="刷新状态" type="button" :disabled="loading" @click="refresh(); if (view === 'files') searchFiles(page)">
+            <RefreshCw :size="16" :class="{ spinning: loading }" />
+          </button>
+          <button class="icon-button mobile-logout" type="button" aria-label="退出登录" title="退出登录" :disabled="signingOut" @click="logout"><LogOut :size="17" /></button>
+        </div>
       </header>
       <div class="content">
         <div class="page-heading">
-          <div><h1>{{ title.label }}</h1><p>{{ title.detail }}</p></div>
+          <h1>{{ title.label }}</h1>
+          <div v-if="view === 'overview'" class="page-actions">
+            <button class="button secondary" type="button" @click="showModal('server')"><Plus :size="16" />添加服务器</button>
+            <button class="button primary" type="button" @click="showModal('mysql')"><Database :size="16" />直连 MySQL</button>
+          </div>
           <button v-if="view === 'servers'" class="button primary" type="button" @click="showModal('server')"><Plus :size="17" /> 添加服务器</button>
+          <button v-if="view === 'databases'" class="button primary" type="button" @click="showModal('mysql')"><Plus :size="17" /> 添加 MySQL 直连</button>
           <button v-if="view === 'files'" class="button primary" type="button" :disabled="!servers.length" @click="showModal('policy')"><Plus :size="17" /> 添加目录策略</button>
         </div>
 
@@ -314,27 +370,25 @@ function readerAddress(server) {
         <template v-if="loaded && view === 'overview'">
           <div class="metrics">
             <article class="metric">
-              <div class="metric-label"><Server :size="18" /><span>已接入服务器</span></div>
+              <div class="metric-label"><Server :size="18" /><span>文件服务器</span></div>
               <strong>{{ number.format(servers.length) }}</strong>
               <a href="#servers">管理服务器 <ChevronRight :size="13" /></a>
             </article>
             <article class="metric">
-              <div class="metric-label"><Database :size="18" /><span>复制正常</span></div>
+              <div class="metric-label"><Database :size="18" /><span>正常复制的实例</span></div>
               <strong>{{ healthyCount }} <span class="unit">/ {{ trackedCount }} 台</span></strong>
-              <span class="metric-detail">延迟目标 60 秒</span>
+              <a href="#databases">{{ activeCount }} 个库可查询 <ChevronRight :size="13" /></a>
             </article>
             <article class="metric">
               <div class="metric-label"><Archive :size="18" /><span>已归档文件</span></div>
               <strong>{{ number.format(fileCount) }}</strong>
               <a href="#files">查找文件 <ChevronRight :size="13" /></a>
             </article>
-            <article class="metric">
-              <div class="metric-label"><HardDrive :size="18" /><span>本地剩余空间</span></div>
+            <article class="metric storage">
+              <div class="metric-label"><HardDrive :size="18" /><span>归档盘可用空间</span></div>
               <strong>{{ bytes(disk.free_bytes) }}</strong>
-              <div v-if="usedPercentage !== null" class="disk-bar" role="progressbar" aria-label="本地磁盘已用比例" :aria-valuenow="usedPercentage" :aria-valuemin="0" :aria-valuemax="100">
-                <span :style="{ width: `${usedPercentage}%` }"></span>
-              </div>
-              <span class="metric-detail">总容量 {{ bytes(disk.total_bytes) }}</span>
+              <span class="metric-detail">共 {{ bytes(disk.total_bytes) }}<template v-if="usedPercentage !== null"> · 已用 {{ usedPercentage }}%</template></span>
+              <div v-if="usedPercentage !== null" class="disk-gauge" :style="{ '--used': `${usedPercentage}%` }" role="progressbar" aria-label="归档盘已用比例" :aria-valuenow="usedPercentage" :aria-valuemin="0" :aria-valuemax="100"><span><HardDrive :size="19" /></span></div>
             </article>
           </div>
 
@@ -347,22 +401,40 @@ function readerAddress(server) {
             </ul>
           </section>
           <section class="panel">
-            <div class="panel-heading"><h2>数据库复制</h2><a class="text-action" href="#databases">管理数据库 <ChevronRight :size="15" /></a></div>
-            <div v-if="servers.length" class="table-scroll">
+            <div class="panel-heading"><h2>数据库复制 <span class="count">{{ databaseSources.length }}</span></h2><a class="text-action" href="#databases">管理数据库 <ArrowRight :size="15" /></a></div>
+            <div v-if="databaseSources.length" class="table-scroll">
               <table class="overview-table">
-                <thead><tr><th>服务器</th><th>状态</th><th>执行延迟</th><th>上次检测</th></tr></thead>
+                <thead><tr><th>连接名称</th><th>同步状态</th><th>执行延迟</th><th>可查询库</th><th>上次检测</th></tr></thead>
                 <tbody>
-                  <tr v-for="server in servers" :key="server.id">
-                    <td class="table-name">{{ server.name }}</td><td><span class="badge" :class="replicaBadge(server)[1]">{{ replicaBadge(server)[0] }}</span></td>
+                  <tr v-for="server in databaseSources" :key="server.id">
+                    <td><a class="source-name" href="#databases"><Database :size="16" />{{ server.name }}</a></td><td><span class="badge" :class="replicaBadge(server)[1]">{{ replicaBadge(server)[0] }}</span></td>
                     <td class="numeric">{{ server.lag_seconds == null ? '—' : `${server.lag_seconds} 秒` }}</td>
+                    <td>{{ server.active_databases?.length ?? 0 }}</td>
                     <td class="numeric muted">{{ time(server.last_checked_at) }}</td>
                   </tr>
                 </tbody>
               </table>
             </div>
-            <div v-else class="empty"><Server :size="24" /><strong>暂无服务器</strong><span>添加公网服务器后即可配置备份。</span><button class="button primary small" type="button" @click="showModal('server')"><Plus :size="16" /> 添加服务器</button></div>
+            <div v-else class="empty"><Database :size="24" /><strong>还没有 MySQL 连接</strong><button class="button secondary small" type="button" @click="showModal('mysql')"><Plus :size="16" /> 添加 MySQL 直连</button></div>
           </section>
-          <div v-if="lastFetched" class="status-note"><span class="status-dot"></span> 最近刷新于 {{ time(lastFetched) }}</div>
+          <section class="panel">
+            <div class="panel-heading"><h2>文件拉取计划 <span class="count">{{ policies.length }}</span></h2><a class="text-action" href="#files">文件归档 <ArrowRight :size="15" /></a></div>
+            <div v-if="policies.length" class="table-scroll">
+              <table class="overview-table">
+                <thead><tr><th>目录</th><th>任务状态</th><th>已归档</th><th>来源服务器</th><th>下次拉取</th></tr></thead>
+                <tbody><tr v-for="policy in scheduledPolicies" :key="policy.id">
+                  <td><button class="source-name" type="button" @click="findPolicyFiles(policy)"><FolderClosed :size="16" />{{ policy.name }}</button></td>
+                  <td><span class="badge" :class="policyBadge(policy)[1]">{{ policyBadge(policy)[0] }}</span></td>
+                  <td class="numeric">{{ number.format(policy.archived_count) }}</td>
+                  <td>{{ serverName(policy.server_id) }}</td>
+                  <td class="numeric muted">{{ policy.state === 'running' ? '正在拉取' : time(policy.next_run_at) }}</td>
+                </tr></tbody>
+              </table>
+            </div>
+            <div v-else class="empty"><FolderClosed :size="24" /><strong>还没有文件拉取计划</strong>
+              <button class="button secondary small" type="button" @click="showModal(servers.length ? 'policy' : 'server')"><Plus :size="16" />{{ servers.length ? '添加目录策略' : '添加文件服务器' }}</button>
+            </div>
+          </section>
         </template>
 
         <!-- 服务器页面仅展示连接元数据，凭据不回显。 -->
@@ -373,33 +445,35 @@ function readerAddress(server) {
               <thead><tr><th>名称</th><th>SSH</th><th>MySQL</th><th class="align-right">操作</th></tr></thead>
               <tbody>
                 <tr v-for="server in servers" :key="server.id">
-                  <td class="table-name">{{ server.name }}</td>
+                  <td><div class="source-name"><component :is="server.platform === 'windows' ? Monitor : Server" :size="16" />{{ server.name }}</div><div class="subline">{{ server.platform === 'windows' ? 'Windows' : 'Linux' }}</div></td>
                   <td><code>{{ server.ssh_user }}@{{ server.ssh_host }}:{{ server.ssh_port }}</code></td>
-                  <td><code>{{ server.mysql_user }}@{{ server.mysql_host }}:{{ server.mysql_port }}</code></td>
+                  <td><code v-if="server.mysql_host">{{ server.mysql_user }}@{{ server.mysql_host }}:{{ server.mysql_port }}</code><span v-else class="muted">仅文件</span></td>
                   <td><div class="row-actions">
                     <button class="button ghost small" type="button" :disabled="!!actionKey" @click="testServer(server)">
                       <Plug :size="15" /> {{ actionKey === `test-${server.id}` ? '检测中' : '测试连接' }}
                     </button>
-                    <button class="button secondary small" type="button" @click="showModal('server', server)">编辑</button>
+                    <button class="button secondary small" type="button" @click="showModal('server', server)"><Pencil :size="13" />编辑</button>
                   </div></td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <div v-else class="empty"><Server :size="25" /><strong>暂无服务器</strong><span>添加公网服务器，填写 SSH 指纹和连接凭据。</span></div>
+          <div v-else class="empty"><Server :size="25" /><strong>暂无 Linux 或 Windows 服务器</strong></div>
         </section>
 
         <!-- 每个源实例显示实际复制范围和只读地址。 -->
         <template v-if="loaded && view === 'databases'">
-          <section v-if="!servers.length" class="panel">
-            <div class="empty"><Database :size="27" /><strong>暂无可配置的数据库</strong><span>添加公网服务器后可选择要备份的数据库。</span><a class="button primary small" href="#servers">前往服务器</a></div>
+          <section v-if="!databaseSources.length" class="panel">
+            <div class="empty"><Database :size="27" /><strong>暂无 MySQL 连接</strong><a class="text-action" href="#servers">通过 SSH 服务器接入 <ArrowRight :size="14" /></a></div>
           </section>
-          <section v-for="server in servers" :key="server.id" class="panel replica-panel">
+          <section v-for="server in databaseSources" :key="server.id" class="panel replica-panel">
             <div class="panel-heading replica-heading">
               <h2><Database :size="20" /> {{ server.name }} <span class="badge" :class="replicaBadge(server)[1]">{{ replicaBadge(server)[0] }}</span></h2>
               <div class="row-actions">
+                <button class="icon-button" type="button" title="测试连接" aria-label="测试连接" :disabled="!!actionKey" @click="testServer(server)"><component :is="actionKey === `test-${server.id}` ? RefreshCw : Plug" :class="{ spinning: actionKey === `test-${server.id}` }" :size="16" /></button>
+                <button class="icon-button" type="button" title="编辑连接" aria-label="编辑连接" @click="showModal(server.platform === 'mysql' ? 'mysql' : 'server', server)"><Pencil :size="15" /></button>
                 <button v-if="server.databases?.length && server.state !== 'initializing'" class="button secondary small" type="button" @click="showModal('run', server)"><ArrowDownToLine :size="15" /> 立即初始化</button>
-                <button class="button primary small" type="button" @click="showModal('database', server)"><Plus :size="16" /> 选择数据库</button>
+                <button class="button primary small" type="button" :disabled="server.state === 'initializing'" @click="showModal('database', server)"><Plus :size="16" /> 选择数据库</button>
               </div>
             </div>
             <div class="replica-body">
@@ -410,6 +484,7 @@ function readerAddress(server) {
                 <div><dt>上次检测</dt><dd class="numeric">{{ time(server.last_checked_at) }}</dd></div>
               </dl>
               <div class="replica-detail">
+                <div><span class="field-caption">{{ server.platform === 'mysql' ? 'MySQL 直连' : 'SSH 隧道' }}</span><code>{{ server.mysql_host }}:{{ server.mysql_port }}</code></div>
                 <div><span class="field-caption">计划备份</span><span v-for="name in server.databases ?? []" :key="name" class="chip">{{ name }}</span><span v-if="!server.databases?.length" class="muted">待选择</span></div>
                 <div><span class="field-caption">当前可查询</span><span v-for="name in server.active_databases ?? []" :key="name" class="chip">{{ name }}</span><span v-if="!server.active_databases?.length" class="muted">待初始化</span></div>
                 <div v-if="server.scheduled_at && ['queued', 'retry'].includes(server.state)"><span class="field-caption">下次初始化</span><span class="numeric">{{ time(server.scheduled_at) }}</span></div>
@@ -434,7 +509,7 @@ function readerAddress(server) {
                 <thead><tr><th>目录 / 来源</th><th>拉取方式</th><th>下次拉取</th><th>上次扫描</th><th>归档文件</th><th class="align-right">操作</th></tr></thead>
                 <tbody>
                   <tr v-for="policy in policies" :key="policy.id">
-                    <td><div class="table-name">{{ policy.name }}</div><div class="subline">{{ serverName(policy.server_id) }} · <code>{{ policy.remote_root }}</code></div></td>
+                    <td><div class="table-name">{{ policy.name }}</div><div class="subline">{{ serverName(policy.server_id) }} · <code>{{ pathLabel(policy) }}</code></div><div v-if="policy.last_error" class="subline breakable" :class="{ 'danger-text': policy.state === 'retry' }">{{ policy.last_error }}</div></td>
                     <td>
                       <div>{{ policy.mode === 'night' ? '夜间不限速' : '全天限速' }}</div>
                       <div class="subline">{{ policy.mode === 'night' ? '00:00–04:00' : `${policy.speed_kib} KiB/s · 每 ${policy.interval_minutes} 分钟` }}</div>
@@ -497,9 +572,13 @@ function readerAddress(server) {
       <form v-if="modal" @submit.prevent="submitModal">
         <div class="dialog-heading"><h2 id="dialog-title">{{ modalTitle }}</h2><button class="icon-button" type="button" aria-label="关闭" :disabled="busy || catalogLoading" @click="closeModal"><X :size="21" /></button></div>
         <div class="dialog-body">
-          <template v-if="modal.type === 'server'">
-            <label class="field">名称<input v-model.trim="form.name" required maxlength="128" placeholder="例如 业务服务器 A" /></label>
-            <fieldset>
+          <template v-if="modal.type === 'server' || modal.type === 'mysql'">
+            <div v-if="modal.type === 'server'" class="platform-control" role="radiogroup" aria-label="操作系统">
+              <label><input v-model="form.platform" type="radio" value="linux" :disabled="!!modal.item" /><Server :size="16" /> Linux</label>
+              <label><input v-model="form.platform" type="radio" value="windows" :disabled="!!modal.item" /><Monitor :size="16" /> Windows</label>
+            </div>
+            <label class="field">名称<input v-model.trim="form.name" required maxlength="100" :placeholder="modal.type === 'mysql' ? '例如 订单主库' : '例如 业务服务器 A'" /></label>
+            <fieldset v-if="modal.type === 'server'">
               <legend>SSH 连接</legend>
               <div class="form-grid endpoint">
                 <label class="field">主机<input v-model.trim="form.ssh_host" required placeholder="server.example.com" autocapitalize="off" /></label>
@@ -507,16 +586,27 @@ function readerAddress(server) {
                 <label class="field">账号<input v-model.trim="form.ssh_user" required autocapitalize="off" /></label>
               </div>
               <label class="field">主机指纹<input v-model.trim="form.ssh_fingerprint" required placeholder="SHA256:…" autocapitalize="off" spellcheck="false" /></label>
-              <label class="field">SSH 私钥<textarea v-model="form.ssh_key" rows="3" :placeholder="modal.item ? '留空保留原私钥' : '粘贴私钥全文，或填写下方密码'" autocomplete="off" spellcheck="false"></textarea></label>
-              <label class="field">SSH 密码<input v-model="form.ssh_password" type="password" :placeholder="modal.item ? '留空保留原密码' : '仅使用密码时填写'" autocomplete="new-password" /></label>
+              <details class="fingerprint-help">
+                <summary>查看 {{ form.platform === 'windows' ? 'Windows PowerShell' : 'Linux' }} 指纹命令</summary>
+                <code v-if="form.platform === 'windows'">Get-ChildItem "$env:ProgramData\ssh\ssh_host_*_key.pub" | ForEach-Object { ssh-keygen -E sha256 -lf $_.FullName }</code>
+                <code v-else>for key in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -E sha256 -lf "$key"; done</code>
+              </details>
+              <label class="field">SSH 密码<input v-model="form.ssh_password" type="password" :placeholder="modal.item ? '留空保留原密码' : '登录密码或加密私钥口令'" autocomplete="new-password" /></label>
+              <details class="fingerprint-help"><summary>SSH 私钥（可选）</summary>
+                <textarea v-model="form.ssh_key" aria-label="SSH 私钥" rows="4" :placeholder="modal.item ? '留空保留原私钥' : '粘贴 OpenSSH 私钥全文'" autocomplete="off" spellcheck="false"></textarea>
+              </details>
             </fieldset>
-            <fieldset>
-              <legend>MySQL 连接 · 公网机端视角</legend>
+            <label v-if="modal.type === 'server'" class="choice connection-option">
+              <input v-model="withMySQL" type="checkbox" :disabled="!!modal.item?.databases?.length" /> 通过 SSH 隧道连接 MySQL
+            </label>
+            <fieldset v-if="withMySQL">
+              <legend>{{ modal.type === 'mysql' ? 'MySQL 直连' : '服务器上的 MySQL' }}</legend>
               <div class="form-grid endpoint">
-                <label class="field">主机<input v-model.trim="form.mysql_host" required autocapitalize="off" /></label>
+                <label class="field">主机<input v-model.trim="form.mysql_host" required autocapitalize="off" placeholder="地址或域名" /></label>
                 <label class="field">端口<input v-model.number="form.mysql_port" type="number" required min="1" max="65535" /></label>
                 <label class="field">账号<input v-model.trim="form.mysql_user" required autocapitalize="off" /></label>
               </div>
+              <span v-if="modal.type === 'mysql'" class="hint">Win10 宿主机地址为 <code>host.docker.internal</code></span>
               <label class="field">MySQL 密码<input v-model="form.mysql_password" type="password" :required="!modal.item" :placeholder="modal.item ? '留空保留原密码' : ''" autocomplete="new-password" /></label>
             </fieldset>
           </template>
@@ -546,9 +636,9 @@ function readerAddress(server) {
           <template v-if="modal.type === 'policy'">
             <div class="form-grid two">
               <label class="field">来源服务器<select v-model="form.server_id" required :disabled="!!modal.item"><option v-for="server in servers" :key="server.id" :value="server.id">{{ server.name }}</option></select></label>
-              <label class="field">目录名称<input v-model.trim="form.name" required maxlength="128" placeholder="例如 业务附件" /></label>
+              <label class="field">目录名称<input v-model.trim="form.name" required maxlength="100" placeholder="例如 业务附件" /></label>
             </div>
-            <label class="field">远程目录<input v-model.trim="form.remote_root" required :readonly="!!modal.item" placeholder="/var/www/uploads" autocapitalize="off" spellcheck="false" /><span v-if="modal.item" class="hint">备份其他源目录时可新建策略。</span></label>
+            <label class="field">远程目录<input v-model.trim="form.remote_root" required :readonly="!!modal.item" :placeholder="selectedServer?.platform === 'windows' ? 'D:\\uploads' : '/var/www/uploads'" autocapitalize="off" spellcheck="false" /></label>
             <label class="field">拉取方式
               <select v-model="form.mode"><option value="night">夜间不限速 · 北京时间 00:00–04:00</option><option value="limited">全天限速</option></select>
             </label>
@@ -563,7 +653,7 @@ function readerAddress(server) {
         </div>
         <div class="dialog-actions">
           <button class="button secondary" type="button" :disabled="busy || catalogLoading" @click="closeModal">取消</button>
-          <button class="button primary" type="submit" :disabled="busy || catalogLoading || (modal.type === 'database' && !form.databases?.length)">{{ busy ? '提交中' : modal.type === 'run' ? '加入队列' : '保存' }}</button>
+          <button class="button primary" type="submit" :disabled="busy || catalogLoading || (modal.type === 'database' && (!form.databases?.length || !catalog.length))">{{ busy ? '提交中' : modal.type === 'run' ? '加入队列' : modal.type === 'mysql' && !modal.item ? '保存并选库' : '保存' }}</button>
         </div>
       </form>
     </dialog>

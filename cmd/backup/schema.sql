@@ -1,7 +1,9 @@
--- 服务器序号同时用于固定复制端口，私钥和密码使用应用密钥加密。
+-- 文件目录使用稳定的来源编号，只有带 MySQL 的来源需要复制槽位。
 CREATE TABLE IF NOT EXISTS servers (
   id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
   name VARCHAR(100) NOT NULL,
+  platform ENUM('linux','windows','mysql') NOT NULL DEFAULT 'linux',
+  replica_slot TINYINT UNSIGNED NULL UNIQUE,
   ssh_host VARCHAR(255) NOT NULL,
   ssh_port SMALLINT UNSIGNED NOT NULL,
   ssh_user VARCHAR(100) NOT NULL,

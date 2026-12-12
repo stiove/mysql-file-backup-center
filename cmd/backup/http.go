@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -15,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -23,7 +20,9 @@ import (
 	"strings"
 	"time"
 
+	"backupcenter/internal/filepull"
 	mysql "github.com/go-sql-driver/mysql"
+	"github.com/pkg/sftp"
 )
 
 var simpleHost = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
@@ -55,7 +54,7 @@ type archiveItem struct {
 	Present      bool      `json:"present"`
 }
 
-// routes 把静态前端和管理接口挂到同一个认证入口。
+// routes 只公开静态页面和登录入口，业务接口统一验证会话。
 func (a *app) routes() http.Handler {
 	router := http.NewServeMux()
 	router.HandleFunc("GET /api/status", a.status)
@@ -68,24 +67,34 @@ func (a *app) routes() http.Handler {
 	router.HandleFunc("PUT /api/policies/{id}", a.savePolicy)
 	router.HandleFunc("POST /api/policies/{id}/run", a.runPolicy)
 	router.HandleFunc("GET /api/files", a.files)
-	router.Handle("GET /", http.FileServer(http.Dir(a.webRoot)))
+	sessions := &sessionStore{tokens: make(map[string]time.Time)}
+	public := http.NewServeMux()
+	public.HandleFunc("POST /api/login", func(w http.ResponseWriter, r *http.Request) {
+		a.login(sessions, w, r)
+	})
+	public.HandleFunc("POST /api/logout", sessions.logout)
+	public.HandleFunc("GET /api/session", func(w http.ResponseWriter, r *http.Request) {
+		username := ""
+		if sessions.valid(r) {
+			username = a.adminUser
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"username": username})
+	})
+	public.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		if !sessions.valid(r) && !a.basicAuth(r) {
+			fail(w, http.StatusUnauthorized, "登录已过期，请重新登录")
+			return
+		}
+		router.ServeHTTP(w, r)
+	})
+	staticFiles := http.NewServeMux()
+	staticFiles.Handle("GET /", http.FileServer(http.Dir(a.webRoot)))
+	public.Handle("/", staticFiles)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Cache-Control", "no-store")
-		user, password, ok := r.BasicAuth()
-		validUser := sha256.Sum256([]byte(a.adminUser))
-		submittedUser := sha256.Sum256([]byte(user))
-		validPassword := sha256.Sum256([]byte(a.adminPass))
-		submittedPassword := sha256.Sum256([]byte(password))
-		userMatch := subtle.ConstantTimeCompare(validUser[:], submittedUser[:])
-		passMatch := subtle.ConstantTimeCompare(validPassword[:], submittedPassword[:])
-		if !ok || userMatch&passMatch != 1 {
-			w.Header().Set("WWW-Authenticate", `Basic realm="Backup Center", charset="UTF-8"`)
-			fail(w, http.StatusUnauthorized, "请输入备份中心账号和密码")
-			return
-		}
 		if r.Method == http.MethodPost || r.Method == http.MethodPut {
 			mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 			origin := r.Header.Get("Origin")
@@ -101,7 +110,7 @@ func (a *app) routes() http.Handler {
 				}
 			}
 		}
-		router.ServeHTTP(w, r)
+		public.ServeHTTP(w, r)
 	})
 }
 
@@ -174,7 +183,7 @@ func (a *app) status(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		s.ReaderHost = a.publicHost
-		s.ReaderPort = readerBase + s.ID*2
+		s.ReaderPort = readerBase + s.Slot*2
 		if s.Bank == "b" {
 			s.ReaderPort++
 		}
@@ -209,14 +218,36 @@ func (a *app) saveServer(w http.ResponseWriter, r *http.Request) {
 	in.Name, in.SSHHost, in.SSHUser = strings.TrimSpace(in.Name), strings.TrimSpace(in.SSHHost), strings.TrimSpace(in.SSHUser)
 	in.MySQLHost, in.MySQLUser = strings.TrimSpace(in.MySQLHost), strings.TrimSpace(in.MySQLUser)
 	in.SSHFingerprint = strings.TrimSpace(in.SSHFingerprint)
-	fingerprint, fingerprintErr := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(in.SSHFingerprint, "SHA256:"))
-	if in.Name == "" || len(in.Name) > 100 || len(in.SSHUser) > 100 || len(in.MySQLUser) > 100 ||
-		in.SSHUser == "" || in.MySQLUser == "" || !strings.HasPrefix(in.SSHFingerprint, "SHA256:") ||
-		fingerprintErr != nil || len(fingerprint) != 32 ||
-		!validHost(in.SSHHost) || !validHost(in.MySQLHost) || !validPort(in.SSHPort) || !validPort(in.MySQLPort) ||
-		len(in.SSHKey) > 32000 || len(in.SSHPassword) > 500 || len(in.MySQLPassword) > 500 {
-		fail(w, http.StatusBadRequest, "请检查服务器地址、端口、账号和 SHA256 主机指纹")
+	if in.Platform == "" {
+		in.Platform = "linux"
+	}
+	if in.Platform != "windows" && in.Platform != "linux" && in.Platform != "mysql" {
+		fail(w, http.StatusBadRequest, "请选择 Linux、Windows 或直连 MySQL")
 		return
+	}
+	if in.Name == "" || len(in.Name) > 100 || len(in.SSHUser) > 100 || len(in.MySQLUser) > 100 ||
+		len(in.SSHKey) > 32000 || len(in.SSHPassword) > 500 || len(in.MySQLPassword) > 500 {
+		fail(w, http.StatusBadRequest, "请检查连接名称和凭据长度")
+		return
+	}
+	if in.Platform == "mysql" {
+		in.SSHHost, in.SSHPort, in.SSHUser, in.SSHFingerprint = "", 0, "", ""
+		in.SSHKey, in.SSHPassword = "", ""
+	} else {
+		fingerprint, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(in.SSHFingerprint, "SHA256:"))
+		if in.SSHUser == "" || !validHost(in.SSHHost) || !validPort(in.SSHPort) ||
+			!strings.HasPrefix(in.SSHFingerprint, "SHA256:") || err != nil || len(fingerprint) != 32 {
+			fail(w, http.StatusBadRequest, "请检查 SSH 地址、端口、账号和 SHA256 主机指纹")
+			return
+		}
+	}
+	hasMySQL := in.Platform == "mysql" || in.MySQLHost != "" || in.MySQLUser != ""
+	if hasMySQL && (in.MySQLUser == "" || !validHost(in.MySQLHost) || !validPort(in.MySQLPort)) {
+		fail(w, http.StatusBadRequest, "请检查 MySQL 地址、端口和账号")
+		return
+	}
+	if !hasMySQL {
+		in.MySQLPort, in.MySQLPassword = 0, ""
 	}
 	a.edit.Lock()
 	defer a.edit.Unlock()
@@ -232,6 +263,14 @@ func (a *app) saveServer(w http.ResponseWriter, r *http.Request) {
 		}
 		if original.State == "initializing" {
 			fail(w, http.StatusConflict, "数据库正在初始化，请完成后修改连接配置")
+			return
+		}
+		if original.Platform != in.Platform {
+			fail(w, http.StatusConflict, "连接类型已绑定，切换类型请新建连接")
+			return
+		}
+		if !hasMySQL && len(original.Databases) != 0 {
+			fail(w, http.StatusConflict, "当前连接已有数据库备份计划")
 			return
 		}
 		if original.Bank != "" && (original.SSHHost != in.SSHHost || original.SSHPort != in.SSHPort ||
@@ -250,45 +289,57 @@ func (a *app) saveServer(w http.ResponseWriter, r *http.Request) {
 		if in.SSHPassword == "" {
 			in.SSHPassword = old.SSHPassword
 		}
-		if in.MySQLPassword == "" {
+		if hasMySQL && in.MySQLPassword == "" {
 			in.MySQLPassword = old.MySQLPassword
 		}
-	} else {
-		if err := a.store.QueryRowContext(ctx, "SELECT COALESCE(MAX(id),0)+1 FROM servers").Scan(&original.ID); err != nil {
+	}
+	if in.Platform != "mysql" && in.SSHKey == "" && in.SSHPassword == "" {
+		fail(w, http.StatusBadRequest, "请填写 SSH 私钥或密码")
+		return
+	}
+	slot := original.Slot
+	if hasMySQL && slot == 0 {
+		var err error
+		slot, err = a.store.availableSlot(ctx)
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(w, http.StatusConflict, "当前部署的 4 个 MySQL 复制槽位均已使用，仍可添加文件服务器")
+			return
+		}
+		if err != nil {
 			dbError(w, err)
 			return
 		}
-		if original.ID > slotCount {
-			fail(w, http.StatusConflict, "当前部署的 4 个服务器槽位都已使用")
-			return
-		}
 	}
-	if in.SSHKey == "" && in.SSHPassword == "" {
-		fail(w, http.StatusBadRequest, "请填写 SSH 私钥或密码")
-		return
+	if !hasMySQL {
+		slot = 0
 	}
 	sealed, err := a.store.encrypt(in.secrets)
 	if err != nil {
 		dbError(w, err)
 		return
 	}
-	args := []any{in.Name, in.SSHHost, in.SSHPort, in.SSHUser, in.SSHFingerprint, in.MySQLHost, in.MySQLPort, in.MySQLUser, sealed}
+	args := []any{in.Name, in.Platform, slot, in.SSHHost, in.SSHPort, in.SSHUser, in.SSHFingerprint, in.MySQLHost, in.MySQLPort, in.MySQLUser, sealed}
 	if r.Method == http.MethodPut {
 		args = append(args, original.ID)
-		result, err := a.store.ExecContext(ctx, `UPDATE servers SET name=?,ssh_host=?,ssh_port=?,ssh_user=?,ssh_fingerprint=?,
+		result, err := a.store.ExecContext(ctx, `UPDATE servers SET name=?,platform=?,replica_slot=NULLIF(?,0),ssh_host=?,ssh_port=?,ssh_user=?,ssh_fingerprint=?,
 			mysql_host=?,mysql_port=?,mysql_user=?,sealed_credentials=? WHERE id=? AND state<>'initializing'`, args...)
 		if !affected(w, result, err) {
 			return
 		}
 	} else {
-		args = append(args, original.ID)
-		_, err := a.store.ExecContext(ctx, `INSERT INTO servers
-			(name,ssh_host,ssh_port,ssh_user,ssh_fingerprint,mysql_host,mysql_port,mysql_user,sealed_credentials,id)
-			VALUES (?,?,?,?,?,?,?,?,?,?)`, args...)
+		result, err := a.store.ExecContext(ctx, `INSERT INTO servers
+			(name,platform,replica_slot,ssh_host,ssh_port,ssh_user,ssh_fingerprint,mysql_host,mysql_port,mysql_user,sealed_credentials)
+			VALUES (?,?,NULLIF(?,0),?,?,?,?,?,?,?,?)`, args...)
 		if err != nil {
 			dbError(w, err)
 			return
 		}
+		id, err := result.LastInsertId()
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		original.ID = int(id)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": original.ID})
 }
@@ -313,17 +364,32 @@ func (a *app) testServer(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	key, err := a.store.sshConfig(value)
-	if err != nil {
-		fail(w, http.StatusBadGateway, err.Error())
-		return
+	if value.Platform != "mysql" {
+		key, err := a.store.sshConfig(value)
+		if err != nil {
+			fail(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		client, err := key.Connect(ctx)
+		if err != nil {
+			fail(w, http.StatusBadGateway, "SSH 连接失败："+err.Error())
+			return
+		}
+		if value.Slot == 0 {
+			defer client.Close()
+			stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+			defer stop()
+			transfer, err := sftp.NewClient(client)
+			if err != nil {
+				fail(w, http.StatusBadGateway, "SFTP 连接失败："+err.Error())
+				return
+			}
+			_ = transfer.Close()
+			writeJSON(w, http.StatusOK, map[string]any{"databases": []string{}})
+			return
+		}
+		_ = client.Close()
 	}
-	client, err := key.Connect(ctx)
-	if err != nil {
-		fail(w, http.StatusBadGateway, "SSH 连接失败："+err.Error())
-		return
-	}
-	_ = client.Close()
 	databases, err := a.inspect(ctx, value)
 	if err != nil {
 		fail(w, http.StatusBadGateway, "MySQL 连接或配置检查失败："+err.Error())
@@ -351,6 +417,10 @@ func (a *app) selectDatabases(w http.ResponseWriter, r *http.Request) {
 	current, err := a.store.server(ctx, id)
 	if err != nil {
 		dbError(w, err)
+		return
+	}
+	if current.Slot == 0 {
+		fail(w, http.StatusBadRequest, "请先配置 MySQL 连接")
 		return
 	}
 	if r.Method == http.MethodPost {
@@ -416,17 +486,25 @@ func (a *app) savePolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in.Name, in.RemoteRoot = strings.TrimSpace(in.Name), strings.TrimSpace(in.RemoteRoot)
-	if !strings.HasPrefix(in.RemoteRoot, "/") || strings.ContainsAny(in.RemoteRoot, "\x00\r\n") || path.Clean(in.RemoteRoot) == "/" ||
-		len(in.RemoteRoot) > 2000 || in.Name == "" || len(in.Name) > 100 ||
+	if len(in.RemoteRoot) > 2000 || in.Name == "" || len(in.Name) > 100 ||
 		(in.Mode != "limited" && in.Mode != "night") ||
 		(in.Mode == "limited" && (in.SpeedKiB < 1 || in.SpeedKiB > 1048576 || in.IntervalMinutes < 1 || in.IntervalMinutes > 1440)) {
 		fail(w, http.StatusBadRequest, "请检查专用源目录、限速和扫描周期")
 		return
 	}
-	in.RemoteRoot = path.Clean(in.RemoteRoot)
 	ctx := r.Context()
-	if _, err := a.store.server(ctx, in.ServerID); err != nil {
+	source, err := a.store.server(ctx, in.ServerID)
+	if err != nil {
 		dbError(w, err)
+		return
+	}
+	if source.Platform == "mysql" {
+		fail(w, http.StatusBadRequest, "直连 MySQL 仅支持数据库备份，请选择文件服务器")
+		return
+	}
+	in.RemoteRoot, err = filepull.RemotePath(source.Platform, in.RemoteRoot)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	now := time.Now().In(a.location)
@@ -563,9 +641,11 @@ func sourceAddress(v server) string {
 	return net.JoinHostPort(v.MySQLHost, strconv.Itoa(v.MySQLPort))
 }
 
-// tunnelAddress 是 Go 本地暴露给 MySQL 客户端的隧道。
-func tunnelAddress(id int) string {
-	return fmt.Sprintf("127.0.0.1:%d", tunnelBase+id)
+func (s server) mysqlAddress() string {
+	if s.Platform == "mysql" {
+		return sourceAddress(s)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", tunnelBase+s.Slot)
 }
 
 // inspect 校验账号能否通过固定的 SSH 隧道读取 MySQL 库列表。
@@ -574,5 +654,5 @@ func (a *app) inspect(ctx context.Context, v server) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return a.replicas.Inspect(ctx, tunnelAddress(v.ID), v.MySQLUser, values.MySQLPassword)
+	return a.replicas.Inspect(ctx, v.mysqlAddress(), v.MySQLUser, values.MySQLPassword)
 }

@@ -190,7 +190,7 @@ func run() error {
 		defer end()
 		_ = httpServer.Shutdown(shutdown)
 	}()
-	log.Printf("备份管理服务已启动，监听 %s", httpServer.Addr)
+	log.Printf("ulam_backup 已启动，监听 %s", httpServer.Addr)
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -228,7 +228,7 @@ func (a *app) listenTunnels(ctx context.Context) error {
 // forward 从最新配置取得公网机凭据，再建立该连接的专用隧道。
 func (a *app) forward(ctx context.Context, connection net.Conn, slot int) {
 	lookup, end := context.WithTimeout(ctx, 5*time.Second)
-	s, err := a.store.server(lookup, slot)
+	s, err := scanServer(a.store.QueryRowContext(lookup, "SELECT "+serverColumns+" FROM servers WHERE replica_slot=? AND platform<>'mysql'", slot))
 	end()
 	if err != nil {
 		_ = connection.Close()
