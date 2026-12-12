@@ -20,11 +20,12 @@ const stateDir = ".backup-state"
 
 // progress 记录远端文件指纹、可继续下载的字节和已确认文件的摘要。
 type progress struct {
-	Path    string `json:"path"`
-	Size    int64  `json:"size"`
-	Mtime   int64  `json:"mtime"`
-	Written int64  `json:"written"`
-	SHA256  string `json:"sha256,omitempty"`
+	Path      string `json:"path"`
+	Alternate bool   `json:"alternate,omitempty"`
+	Size      int64  `json:"size"`
+	Mtime     int64  `json:"mtime"`
+	Written   int64  `json:"written"`
+	SHA256    string `json:"sha256,omitempty"`
 }
 
 func (m progress) matches(info fs.FileInfo) bool {
@@ -68,7 +69,10 @@ func (p *puller) loadProgress(name string) (progress, error) {
 }
 
 func validateProgress(record progress, name string) error {
-	for index, segment := range strings.Split(record.Path, "/") {
+	if !fs.ValidPath(record.Path) || record.Path == "." || strings.ContainsRune(record.Path, 0) || len(record.Path) > 3800 {
+		return errors.New("断点相对路径无效")
+	}
+	for index, segment := range strings.Split(record.destination(), "/") {
 		if !windowsName(segment) || (index == 0 && strings.EqualFold(segment, stateDir)) {
 			return errors.New("断点相对路径无效")
 		}
@@ -81,6 +85,46 @@ func validateProgress(record progress, name string) error {
 		if err != nil || len(digest) != sha256.Size || record.Written != record.Size {
 			return errors.New("断点文件的完成校验状态无效")
 		}
+	}
+	return nil
+}
+
+func (record progress) destination() string {
+	return archivePath(record.Path, record.Alternate)
+}
+
+func (p *puller) chooseDestination(ctx context.Context, record *progress, siblings map[string]struct{}) error {
+	local := record.destination()
+	base := path.Base(local)
+	_, sibling := siblings[strings.ToUpper(base)]
+	claimed := base != path.Base(record.Path) && sibling
+	if !claimed {
+		var err error
+		claimed, err = p.index.LocalInUse(ctx, p.options.PolicyID, local)
+		if err != nil {
+			return fmt.Errorf("查询归档目标: %w", err)
+		}
+	}
+	if !claimed && local != record.Path {
+		_, err := p.root.Lstat(local)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		claimed = err == nil
+	}
+	if claimed {
+		record.Alternate = true
+		local = record.destination()
+		taken, err := p.index.LocalInUse(ctx, p.options.PolicyID, local)
+		if err != nil {
+			return err
+		}
+		if taken {
+			return errors.New("归档目标和备用名称均已被占用")
+		}
+	}
+	if len(local) > 3800 {
+		return errors.New("转换后的归档相对路径过长")
 	}
 	return nil
 }
@@ -144,23 +188,25 @@ func (p *puller) checksum(ctx context.Context, name string, size int64) (string,
 
 // commit 先发布文件，再写索引。两者之间的崩溃由持久化断点补偿。
 func (p *puller) commit(ctx context.Context, record progress) error {
-	final := record.Path
+	final := record.destination()
 	if err := p.root.MkdirAll(path.Dir(final), 0750); err != nil {
 		return err
 	}
-	if err := publish(p.root, partName(final), final); err != nil {
+	if err := publish(p.root, partName(record.Path), final); err != nil {
 		return fmt.Errorf("发布归档文件: %w", err)
 	}
 	return p.record(ctx, record)
 }
 
 func (p *puller) record(ctx context.Context, record progress) error {
-	if err := p.syncDirectory(path.Dir(record.Path)); err != nil {
+	final := record.destination()
+	if err := p.syncDirectory(path.Dir(final)); err != nil {
 		return err
 	}
 	if err := p.index.Record(ctx, Entry{
 		PolicyID:     p.options.PolicyID,
 		RelativePath: record.Path,
+		LocalPath:    final,
 		Size:         record.Size,
 		ModifiedAt:   time.Unix(record.Mtime, 0).UTC(),
 		SHA256:       record.SHA256,
@@ -217,7 +263,8 @@ func (p *puller) reconcile(ctx context.Context) error {
 // recoverCompleted 校验已完成文件，重复发布时确认目标确实来自自己的临时文件。
 func (p *puller) recoverCompleted(ctx context.Context, record progress) error {
 	part := partName(record.Path)
-	finalInfo, finalErr := p.root.Lstat(record.Path)
+	final := record.destination()
+	finalInfo, finalErr := p.root.Lstat(final)
 	partInfo, partErr := p.root.Lstat(part)
 	if finalErr != nil && !errors.Is(finalErr, fs.ErrNotExist) {
 		return finalErr
@@ -228,7 +275,7 @@ func (p *puller) recoverCompleted(ctx context.Context, record progress) error {
 	if finalErr == nil && partErr == nil && !os.SameFile(finalInfo, partInfo) {
 		return errors.New("归档名称已存在且属于另一个文件")
 	}
-	file := record.Path
+	file := final
 	if finalErr != nil {
 		file = part
 	}

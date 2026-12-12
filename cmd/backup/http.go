@@ -586,10 +586,11 @@ func (a *app) files(w http.ResponseWriter, r *http.Request) {
 	filter := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(q)
 	const pageSize = 50
 	rows, err := a.store.QueryContext(r.Context(), `SELECT f.policy_id,p.name,s.id,s.name,f.relative_path,
+		COALESCE(f.local_relative_path,f.relative_path),
 		f.size,f.modified_at,f.archived_at FROM archived_files f
 		JOIN policies p ON p.id=f.policy_id JOIN servers s ON s.id=p.server_id
-		WHERE (?=0 OR p.id=?) AND (?='' OR f.relative_path LIKE ? ESCAPE '!')
-		ORDER BY f.id DESC LIMIT ? OFFSET ?`, policyID, policyID, q, "%"+filter+"%", pageSize+1, (page-1)*pageSize)
+		WHERE (?=0 OR p.id=?) AND (?='' OR f.relative_path LIKE ? ESCAPE '!' OR f.local_relative_path LIKE ? ESCAPE '!')
+		ORDER BY f.id DESC LIMIT ? OFFSET ?`, policyID, policyID, q, "%"+filter+"%", "%"+filter+"%", pageSize+1, (page-1)*pageSize)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -599,13 +600,14 @@ func (a *app) files(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var item archiveItem
 		var serverID int
+		var localRelative string
 		if err := rows.Scan(&item.PolicyID, &item.PolicyName, &serverID, &item.ServerName, &item.RelativePath,
-			&item.Size, &item.ModifiedAt, &item.ArchivedAt); err != nil {
+			&localRelative, &item.Size, &item.ModifiedAt, &item.ArchivedAt); err != nil {
 			dbError(w, err)
 			return
 		}
-		item.LocalPath = a.displayPath(serverID, item.PolicyID, item.RelativePath)
-		relative := filepath.FromSlash(item.RelativePath)
+		item.LocalPath = a.displayPath(serverID, item.PolicyID, localRelative)
+		relative := filepath.FromSlash(localRelative)
 		if filepath.IsLocal(relative) {
 			info, err := os.Stat(filepath.Join(a.archiveRoot, policyFolder(serverID, item.PolicyID), relative))
 			item.Present = err == nil && info.Mode().IsRegular()

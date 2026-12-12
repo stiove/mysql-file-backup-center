@@ -45,10 +45,14 @@ CREATE TABLE IF NOT EXISTS archived_files (
   policy_id BIGINT NOT NULL,
   path_hash BINARY(32) NOT NULL,
   relative_path TEXT NOT NULL,
+  local_relative_path TEXT NULL,
+  local_path_hash BINARY(32) GENERATED ALWAYS AS
+    (UNHEX(SHA2(UPPER(COALESCE(local_relative_path,relative_path)),256))) VIRTUAL,
   size BIGINT NOT NULL,
   modified_at DATETIME NOT NULL,
   sha256 CHAR(64) NOT NULL,
   archived_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   UNIQUE KEY (policy_id,path_hash),
+  KEY idx_archive_local_path (policy_id,local_path_hash),
   FOREIGN KEY (policy_id) REFERENCES policies(id)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;

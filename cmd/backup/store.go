@@ -111,6 +111,21 @@ func (s store) initialize(ctx context.Context) error {
 			return err
 		}
 	}
+	// 旧归档的落盘名就是原名，虚拟列让两类记录共享同一个查重索引。
+	var localPathAdded bool
+	if err := s.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM information_schema.COLUMNS
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='archived_files' AND COLUMN_NAME='local_relative_path')`).Scan(&localPathAdded); err != nil {
+		return err
+	}
+	if !localPathAdded {
+		if _, err := s.ExecContext(ctx, `ALTER TABLE archived_files
+			ADD COLUMN local_relative_path TEXT NULL,
+			ADD COLUMN local_path_hash BINARY(32) GENERATED ALWAYS AS
+				(UNHEX(SHA2(UPPER(COALESCE(local_relative_path,relative_path)),256))) VIRTUAL,
+			ADD KEY idx_archive_local_path (policy_id,local_path_hash)`); err != nil {
+			return fmt.Errorf("升级文件归档路径索引: %w", err)
+		}
+	}
 	// 升级被中断时可重复补齐旧实例原有的连接端口。
 	_, err := s.ExecContext(ctx, `UPDATE servers SET replica_slot=id
 		WHERE replica_slot IS NULL AND mysql_host<>'' AND id BETWEEN 1 AND ?`, slotCount)
@@ -252,12 +267,25 @@ func (s store) Lookup(ctx context.Context, policyID int64, path string) (bool, e
 	return err == nil, err
 }
 
+// LocalInUse 同时检查历史路径，避免已清理文件的路径被其他来源复用。
+func (s store) LocalInUse(ctx context.Context, policyID int64, localPath string) (bool, error) {
+	var claimed bool
+	err := s.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM archived_files
+		WHERE policy_id=? AND local_path_hash=UNHEX(SHA2(UPPER(CONVERT(? USING utf8mb4) COLLATE utf8mb4_0900_bin),256)))`,
+		policyID, localPath).Scan(&claimed)
+	return claimed, err
+}
+
 // Record 在文件完成落盘后登记索引，允许重试同一个文件。
 func (s store) Record(ctx context.Context, entry filepull.Entry) error {
 	digest := sha256.Sum256([]byte(entry.RelativePath))
+	var localPath sql.NullString
+	if entry.LocalPath != "" && entry.LocalPath != entry.RelativePath {
+		localPath = sql.NullString{String: entry.LocalPath, Valid: true}
+	}
 	_, err := s.ExecContext(ctx, `INSERT INTO archived_files
-		(policy_id,path_hash,relative_path,size,modified_at,sha256) VALUES (?,?,?,?,?,?)
-		ON DUPLICATE KEY UPDATE id=id`, entry.PolicyID, digest[:], entry.RelativePath, entry.Size,
+		(policy_id,path_hash,relative_path,local_relative_path,size,modified_at,sha256) VALUES (?,?,?,?,?,?,?)
+		ON DUPLICATE KEY UPDATE id=id`, entry.PolicyID, digest[:], entry.RelativePath, localPath, entry.Size,
 		entry.ModifiedAt.UTC(), entry.SHA256)
 	return err
 }

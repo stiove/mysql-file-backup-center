@@ -30,6 +30,7 @@ type Options struct {
 type Entry struct {
 	PolicyID     int64
 	RelativePath string
+	LocalPath    string
 	Size         int64
 	ModifiedAt   time.Time
 	SHA256       string
@@ -38,6 +39,7 @@ type Entry struct {
 // Index 保存文件索引。Record 必须可重试，并按策略和原始相对路径去重。
 type Index interface {
 	Lookup(ctx context.Context, policyID int64, relativePath string) (bool, error)
+	LocalInUse(ctx context.Context, policyID int64, localPath string) (bool, error)
 	Record(ctx context.Context, entry Entry) error
 }
 
@@ -124,6 +126,11 @@ func (p *puller) scan(ctx context.Context, client *sftp.Client, remoteRoot, rela
 		p.fail(directory, err)
 		return nil
 	}
+	// 先预留同一目录中已有的原名，转换结果不受 SFTP 返回顺序影响。
+	siblings := make(map[string]struct{}, len(entries))
+	for _, info := range entries {
+		siblings[strings.ToUpper(info.Name())] = struct{}{}
+	}
 	for _, info := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -132,8 +139,8 @@ func (p *puller) scan(ctx context.Context, client *sftp.Client, remoteRoot, rela
 			continue
 		}
 		name := info.Name()
-		if !windowsName(name) || (relative == "" && strings.EqualFold(name, stateDir)) {
-			p.fail(path.Join(relative, name), errors.New("文件或目录名称与 Windows 归档路径不兼容"))
+		if !sourceName(name) {
+			p.fail(relative, errors.New("远端目录项包含无效名称"))
 			continue
 		}
 		child := path.Join(relative, name)
@@ -157,7 +164,7 @@ func (p *puller) scan(ctx context.Context, client *sftp.Client, remoteRoot, rela
 			p.report.Skipped++
 			continue
 		}
-		err = p.archive(ctx, client, path.Join(remoteRoot, child), child)
+		err = p.archive(ctx, client, path.Join(remoteRoot, child), child, siblings)
 		if err != nil {
 			if lastErr := ctx.Err(); lastErr != nil {
 				return lastErr
@@ -213,7 +220,7 @@ func windowsName(name string) bool {
 }
 
 // archive 下载文件的稳定版本，已完成但等待索引写入的副本由 reconcile 处理。
-func (p *puller) archive(ctx context.Context, client *sftp.Client, remoteName, relative string) error {
+func (p *puller) archive(ctx context.Context, client *sftp.Client, remoteName, relative string, siblings map[string]struct{}) error {
 	info, err := client.Lstat(remoteName)
 	if err != nil {
 		return err
@@ -230,6 +237,9 @@ func (p *puller) archive(ctx context.Context, client *sftp.Client, remoteName, r
 			meta.Written = old.Written
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := p.chooseDestination(ctx, &meta, siblings); err != nil {
 		return err
 	}
 

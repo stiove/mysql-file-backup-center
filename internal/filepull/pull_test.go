@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +28,15 @@ type testIndex struct {
 func (i *testIndex) Lookup(_ context.Context, _ int64, relative string) (bool, error) {
 	_, ok := i.entries[relative]
 	return ok, nil
+}
+
+func (i *testIndex) LocalInUse(_ context.Context, _ int64, localPath string) (bool, error) {
+	for _, entry := range i.entries {
+		if strings.EqualFold(entry.LocalPath, localPath) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (i *testIndex) Record(_ context.Context, entry Entry) error {
